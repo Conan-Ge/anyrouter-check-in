@@ -19,6 +19,10 @@ import httpx
 from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
+# 必须在导入 utils.notify 之前加载 .env：
+# utils.notify 在模块级实例化 NotificationKit 并读取环境变量
+load_dotenv()
+
 from utils.browser import (
 	BrowserLoginResult,
 	has_session_cookie,
@@ -37,8 +41,6 @@ from utils.config import AccountConfig, AppConfig, load_accounts_config
 from utils.debug import debug_print, is_debug_enabled
 from utils.notify import notify
 from utils.proxy import get_playwright_proxy, get_proxy_server
-
-load_dotenv()
 
 BALANCE_HASH_FILE = 'balance_hash.txt'
 
