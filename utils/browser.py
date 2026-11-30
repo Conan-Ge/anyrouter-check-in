@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import time
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING
 from utils.debug import debug_print, is_debug_enabled
 from utils.popups import dismiss_popups, setup_popup_guard
 from utils.proxy import get_playwright_proxy
+from utils.runtime import prepare_browser_runtime
 
 if TYPE_CHECKING:
 	from playwright.async_api import BrowserContext, Locator, Page
@@ -46,6 +48,8 @@ SUBMIT_SELECTORS = (
 SESSION_COOKIE_NAME = 'session'
 USER_SELF_API_SUFFIX = '/api/user/self'
 CONSOLE_PATH = '/console'
+# NewAPI/OneAPI 衍生站点登录后可能跳转这些控制台路径，而不是 /console
+LOGGED_IN_PATHS = (CONSOLE_PATH, '/dashboard', '/overview')
 DEFAULT_SCREENSHOT_DIR = 'checkin_screenshots'
 DEFAULT_TIMEOUT_MS = 60_000
 _pending_notify_screenshots: list[Path] = []
@@ -201,6 +205,7 @@ class _EphemeralBrowserContext:
 
 
 async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: bool = False) -> BrowserContext:
+	prepare_browser_runtime()
 	_ensure_binary_path(settings)
 
 	launch_kwargs: dict = {
@@ -394,9 +399,9 @@ async def _parse_user_self_response(response) -> dict | None:
 
 
 async def is_logged_in(page: Page) -> bool:
-	"""快速判断：是否在 /console，或仍停留在登录页。"""
+	"""快速判断：是否已在控制台页面，或仍停留在登录页。"""
 	url = page.url.lower()
-	if CONSOLE_PATH in url:
+	if any(path in url for path in LOGGED_IN_PATHS):
 		return True
 	if '/login' in url or '/signin' in url or '/sign-in' in url:
 		return False
@@ -444,8 +449,16 @@ async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) ->
 
 	page.on('response', on_response)
 	try:
-		print(f'[INFO] Verifying login via {console_url} and {USER_SELF_API_SUFFIX}')
-		await page.goto(console_url, wait_until='load', timeout=min(timeout_ms, 60_000))
+		# 部分 NewAPI 衍生站点（如新版 anyrouter）登录后停在 /dashboard/overview，
+		# 跳到 /console 不会触发 /api/user/self；若已在控制台页面则直接原地验证。
+		verify_url = console_url
+		current_url = page.url.lower()
+		if any(path in current_url for path in LOGGED_IN_PATHS) and not any(
+			marker in current_url for marker in ('/login', '/signin', '/sign-in')
+		):
+			verify_url = page.url
+		print(f'[INFO] Verifying login via {verify_url} and {USER_SELF_API_SUFFIX}')
+		await page.goto(verify_url, wait_until='load', timeout=min(timeout_ms, 60_000))
 		try:
 			await page.wait_for_load_state('networkidle', timeout=20_000)
 		except Exception:  # nosec B110
@@ -455,6 +468,18 @@ async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) ->
 			try:
 				await asyncio.wait_for(verified.wait(), timeout=verify_timeout / 1000)
 			except TimeoutError:
+				pass
+
+		# 新版 NewAPI 衍生站点（如 anyrouter）不再请求 /api/user/self，
+		# 而是把登录用户信息放在 localStorage.user，用 new_api_refresh cookie 认证。
+		if captured_profile is None:
+			try:
+				stored_user = await page.evaluate('localStorage.getItem("user")')
+				if stored_user:
+					profile = json.loads(stored_user)
+					if isinstance(profile, dict) and profile.get('id'):
+						captured_profile = profile
+			except Exception:  # nosec B110
 				pass
 	finally:
 		page.remove_listener('response', on_response)

@@ -49,6 +49,9 @@ jobs:
         sudo apt-get install -y xvfb fonts-noto-color-emoji fonts-freefont-ttf fonts-unifont \
           fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf
 
+    - name: 安装 AnyRouter 普通浏览器
+      run: uv run playwright install --with-deps --only-shell chromium
+
     - name: 缓存 CloakBrowser 二进制
       uses: actions/cache@v5
       id: cloakbrowser-cache

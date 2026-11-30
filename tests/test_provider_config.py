@@ -3,6 +3,15 @@ import json
 from utils.config import AppConfig, ProviderConfig
 
 
+def test_partial_builtin_override_inherits_domain(monkeypatch):
+	monkeypatch.setenv('PROVIDERS', json.dumps({'anyrouter': {'use_proxy': True}}))
+	provider = AppConfig.load_from_env().providers['anyrouter']
+	assert provider.domain == 'https://anyrouter.top'
+	assert provider.use_proxy is True
+	assert provider.sign_in_path is None
+	assert not provider.needs_waf_cookies()
+
+
 def test_builtin_provider_profile_persistence_defaults(monkeypatch):
 	monkeypatch.delenv('PROVIDERS', raising=False)
 

@@ -9,6 +9,8 @@ import json
 import os
 import sys
 from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
 
 if hasattr(sys.stdout, 'reconfigure'):
 	sys.stdout.reconfigure(line_buffering=True)
@@ -16,6 +18,7 @@ if hasattr(sys.stderr, 'reconfigure'):
 	sys.stderr.reconfigure(line_buffering=True)
 
 import httpx
+import playwright
 from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
@@ -41,6 +44,7 @@ from utils.config import AccountConfig, AppConfig, load_accounts_config
 from utils.debug import debug_print, is_debug_enabled
 from utils.notify import notify
 from utils.proxy import get_playwright_proxy, get_proxy_server
+from utils.runtime import prepare_browser_runtime
 
 BALANCE_HASH_FILE = 'balance_hash.txt'
 
@@ -352,6 +356,93 @@ def format_check_in_notification(detail: dict) -> str:
 	return '\n'.join(lines)
 
 
+async def check_in_anyrouter(account: AccountConfig, login_path: str, *, use_proxy: bool):
+	proxy = get_proxy_server(use_proxy=use_proxy)
+	if use_proxy and not proxy:
+		return False, None, {'error': 'AnyRouter 已配置使用代理，但 CHECKIN_PROXY_URL 未设置'}
+	path = urlsplit(login_path)
+	if path.scheme or path.netloc or not login_path.startswith('/') or '\\' in login_path:
+		return False, None, {'error': 'AnyRouter 登录路径无效'}
+
+	credentials = {'email': account.email, 'password': account.password}
+	if not account.has_login_credentials():
+		session = parse_cookies(account.cookies).get('session')
+		if not isinstance(session, str) or not session:
+			return False, None, {'error': 'AnyRouter 需要邮箱密码或有效的 session cookie'}
+		credentials = {'session': session}
+
+	driver = Path(playwright.__file__).resolve().parent / 'driver'
+	worker = Path(__file__).resolve().parent / 'utils' / 'anyrouter_checkin.cjs'
+	command = [str(driver / ('node.exe' if sys.platform == 'win32' else 'node')), str(worker), str(driver / 'package')]
+	env = {
+		key: value
+		for key, value in os.environ.items()
+		if key.upper()
+		in {
+			'PATH',
+			'HOME',
+			'USERPROFILE',
+			'SYSTEMROOT',
+			'WINDIR',
+			'LOCALAPPDATA',
+			'TEMP',
+			'TMP',
+			'LANG',
+			'PLAYWRIGHT_BROWSERS_PATH',
+			'PROCESSOR_ARCHITECTURE',
+		}
+	}
+	if sys.platform == 'linux' and os.geteuid() == 0:
+		launcher = [
+			'systemd-run',
+			'--quiet',
+			'--collect',
+			'--wait',
+			'--pipe',
+			'-p',
+			'DynamicUser=yes',
+			'-p',
+			'PrivateTmp=yes',
+			'-p',
+			'RuntimeMaxSec=85s',
+		]
+		if browsers_path := env.get('PLAYWRIGHT_BROWSERS_PATH'):
+			launcher.append(f'--setenv=PLAYWRIGHT_BROWSERS_PATH={browsers_path}')
+		command = launcher + command
+
+	payload = json.dumps({'loginPath': login_path, 'proxy': proxy, **credentials}).encode()
+	try:
+		process = await asyncio.create_subprocess_exec(
+			*command,
+			env=env,
+			stdin=asyncio.subprocess.PIPE,
+			stdout=asyncio.subprocess.PIPE,
+			stderr=asyncio.subprocess.DEVNULL,
+		)
+		try:
+			stdout, _ = await asyncio.wait_for(process.communicate(payload), timeout=95)
+		except TimeoutError:
+			if process.returncode is None:
+				process.kill()
+				await process.wait()
+			return False, None, {'error': 'AnyRouter 普通浏览器签到超时'}
+		result = json.loads(stdout)
+	except (OSError, ValueError):
+		return False, None, {'error': '无法运行 AnyRouter 普通浏览器，请检查 Chromium 安装'}
+
+	status = result.get('status')
+	if process.returncode != 0 or status not in ('already_checked', 'checked'):
+		return False, None, {'error': result.get('error', '未确认 AnyRouter 签到状态')}
+	print(f'[SUCCESS] {account.name or "AnyRouter"}: {status}')
+	return True, None, {'profile_status': status, 'reward': result.get('reward')}
+
+
+def format_anyrouter_notification(name: str, result: dict) -> str:
+	status = '今日已签到，本次未重复领取' if result['profile_status'] == 'already_checked' else '本次签到成功'
+	reward = f'+${result["reward"]}' if result['reward'] is not None else '页面未显示金额'
+	return f'[CHECK-IN] {name}\n  ━━━━━━━━━━━━━━━━━━━━\n  {status}\n  今日签到奖励: {reward}'
+
+
 async def check_in_account(account: AccountConfig, account_index: int, app_config: AppConfig):
 	"""为单个账号执行签到操作"""
 	account_name = account.get_display_name(account_index)
@@ -363,6 +454,9 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		return False, None, None
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
+
+	if account.provider == 'anyrouter':
+		return await check_in_anyrouter(account, provider_config.login_path, use_proxy=provider_config.use_proxy)
 
 	# 邮箱密码优先
 	all_cookies = None
@@ -422,7 +516,6 @@ def run_check_in_requests(
 		client_kwargs: dict = {'http2': True, 'timeout': 30.0}
 		proxy_url = get_proxy_server(use_proxy=use_proxy)
 		if proxy_url:
-			client_kwargs['proxy'] = proxy_url
 			if is_debug_enabled():
 				print(f'[INFO] {account_name}: HTTP client proxy enabled: {proxy_url}')
 			else:
@@ -430,6 +523,8 @@ def run_check_in_requests(
 		elif use_proxy:
 			print(f'[WARN] {account_name}: Provider requires proxy but CHECKIN_PROXY_URL is not set')
 
+		# Retry only connection establishment failures, before a request is sent.
+		client_kwargs['transport'] = httpx.HTTPTransport(http2=True, proxy=proxy_url, retries=2)
 		with httpx.Client(**client_kwargs) as client:
 			client.cookies.update(all_cookies)
 
@@ -513,7 +608,6 @@ async def main():
 	current_balances = {}
 	account_check_in_details = {}
 	need_notify = False
-	balance_changed = False
 
 	for i, account in enumerate(accounts):
 		account_key = f'account_{i + 1}'
@@ -521,6 +615,12 @@ async def main():
 			success, user_info_before, user_info_after = await check_in_account(account, i, app_config)
 			if success:
 				success_count += 1
+				if user_info_after and 'profile_status' in user_info_after:
+					need_notify = True
+					notification_content.append(
+						format_anyrouter_notification(account.get_display_name(i), user_info_after)
+					)
+					continue
 
 			should_notify_this_account = False
 
@@ -579,25 +679,18 @@ async def main():
 	current_balance_hash = generate_balance_hash(current_balances) if current_balances else None
 	if current_balance_hash:
 		if last_balance_hash is None:
-			balance_changed = True
 			need_notify = True
 			print('[NOTIFY] First run detected, will send notification with current balances')
 		elif current_balance_hash != last_balance_hash:
-			balance_changed = True
 			need_notify = True
 			print('[NOTIFY] Balance changes detected, will send notification')
 		else:
 			print('[INFO] No balance changes detected')
 
-	if balance_changed:
-		for i, account in enumerate(accounts):
-			account_key = f'account_{i + 1}'
-			if account_key in account_check_in_details:
-				detail = account_check_in_details[account_key]
-				account_name = detail['name']
-				account_result = format_check_in_notification(detail)
-				if not any(account_name in item for item in notification_content):
-					notification_content.append(account_result)
+	if need_notify:
+		for detail in account_check_in_details.values():
+			if detail['success']:
+				notification_content.append(format_check_in_notification(detail))
 
 	if current_balance_hash:
 		save_balance_hash(current_balance_hash)
@@ -633,7 +726,7 @@ async def main():
 
 		print(notify_content)
 		notify.push_message('AnyRouter Check-in Alert', notify_content, msg_type='text')
-		print('[NOTIFY] Notification sent due to failures or balance changes')
+		print('[NOTIFY] Check-in report sent')
 	else:
 		print('[INFO] All accounts successful and no balance changes detected, notification skipped')
 
@@ -642,6 +735,7 @@ async def main():
 
 def run_main():
 	"""运行主函数的包装函数"""
+	prepare_browser_runtime()
 	try:
 		asyncio.run(main())
 	except KeyboardInterrupt:

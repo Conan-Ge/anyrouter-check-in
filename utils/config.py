@@ -52,7 +52,7 @@ class ProviderConfig:
 		default_persist_profile = defaults.persist_profile if defaults else False
 		return cls(
 			name=name,
-			domain=data['domain'],
+			domain=data.get('domain', defaults.domain) if defaults else data['domain'],
 			login_path=data.get('login_path', defaults.login_path if defaults else '/login'),
 			sign_in_path=data.get('sign_in_path', defaults.sign_in_path if defaults else '/api/user/sign_in'),
 			user_info_path=data.get('user_info_path', defaults.user_info_path if defaults else '/api/user/self'),
@@ -86,11 +86,7 @@ class AppConfig:
 				name='anyrouter',
 				domain='https://anyrouter.top',
 				login_path='/login',
-				sign_in_path='/api/user/sign_in',
-				user_info_path='/api/user/self',
-				api_user_key='new-api-user',
-				bypass_method='waf_cookies',
-				waf_cookie_names=['acw_tc', 'cdn_sec_tc', 'acw_sc__v2'],
+				sign_in_path=None,
 				use_proxy=False,
 				persist_profile=True,
 			),
